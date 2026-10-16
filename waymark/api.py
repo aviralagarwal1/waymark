@@ -5,7 +5,7 @@ from html import escape
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
@@ -18,6 +18,7 @@ from waymark.models import Delivery, Evidence, Match, Preference, RuntimeState, 
 from waymark.schemas import Approval, Credentials, EmailRequest, ImportCommit, MatchPatch, PasswordConfirm, PasswordReset, Preferences, TargetInput, TargetPatch, TokenRequest
 from waymark.services import create_target, edit_target, enqueue, get_target, preferences, serialize, target_dict
 from waymark.settings import Settings
+from waymark.wake import wake_worker
 
 
 def create_app(settings=None):
@@ -77,6 +78,12 @@ def create_app(settings=None):
             return forwarded[-hops]
         return request.client.host if request.client else "unknown"
 
+    def wake(background):
+        # A scheduled worker may not run again for hours; start it now for
+        # work someone is waiting on. Runs after the response is sent.
+        if settings.worker_job:
+            background.add_task(wake_worker, settings.worker_job)
+
     def set_session_cookie(response, token):
         response.set_cookie(auth.SESSION_COOKIE, token, max_age=auth.SESSION_DAYS * 86400, httponly=True,
                             secure=settings.secure_cookies, samesite="lax", path="/")
@@ -85,7 +92,7 @@ def create_app(settings=None):
     # the email has an account, so the responses never confirm who is registered.
 
     @app.post("/api/auth/signup", status_code=202)
-    def signup(data: Credentials, request: Request, response: Response):
+    def signup(data: Credentials, request: Request, response: Response, background: BackgroundTasks):
         email = auth.normalize_email(data.email)
         auth.check_password_rules(data.password)
         timestamp = now()
@@ -98,6 +105,7 @@ def create_app(settings=None):
                 else:
                     token = auth.issue_token(session, existing, "verify", timestamp)
                     auth.queue_account_email(session, existing, "verify", settings.base_url, timestamp, token)
+                wake(background)
                 return {"status": "check_email"}
             if settings.mode == "demo":
                 # Demo mode sends no email, so demo accounts start verified,
@@ -109,6 +117,7 @@ def create_app(settings=None):
             user = auth.create_user(session, email, data.password, timestamp)
             token = auth.issue_token(session, user, "verify", timestamp)
             auth.queue_account_email(session, user, "verify", settings.base_url, timestamp, token)
+        wake(background)
         return {"status": "check_email"}
 
     @app.post("/api/auth/verify")
@@ -139,7 +148,7 @@ def create_app(settings=None):
         raise raise_after
 
     @app.post("/api/auth/resend", status_code=202)
-    def resend(data: EmailRequest, request: Request):
+    def resend(data: EmailRequest, request: Request, background: BackgroundTasks):
         email = auth.normalize_email(data.email)
         timestamp = now()
         with db.session.begin() as session:
@@ -148,10 +157,11 @@ def create_app(settings=None):
             if user and not user.email_verified_at:
                 token = auth.issue_token(session, user, "verify", timestamp)
                 auth.queue_account_email(session, user, "verify", settings.base_url, timestamp, token)
+                wake(background)
         return {"status": "check_email"}
 
     @app.post("/api/auth/forgot", status_code=202)
-    def forgot(data: EmailRequest, request: Request):
+    def forgot(data: EmailRequest, request: Request, background: BackgroundTasks):
         email = auth.normalize_email(data.email)
         timestamp = now()
         with db.session.begin() as session:
@@ -160,6 +170,7 @@ def create_app(settings=None):
             if user:
                 token = auth.issue_token(session, user, "reset", timestamp)
                 auth.queue_account_email(session, user, "reset", settings.base_url, timestamp, token)
+                wake(background)
         return {"status": "check_email"}
 
     @app.post("/api/auth/reset")
@@ -255,19 +266,22 @@ def create_app(settings=None):
         return Response(status_code=204)
 
     @app.post("/api/targets/{target_id}/research")
-    def research(target_id: str, user_id: str = Depends(current_user)):
+    def research(target_id: str, background: BackgroundTasks, user_id: str = Depends(current_user)):
         with db.session.begin() as session:
             row = get_target(session, target_id, user_id)
-            task = enqueue(session, "research", row)
-            return {"task_id": task.id}
+            task_id = enqueue(session, "research", row).id
+        wake(background)
+        return {"task_id": task_id}
 
     @app.post("/api/targets/{target_id}/check")
-    def check(target_id: str, user_id: str = Depends(current_user)):
+    def check(target_id: str, background: BackgroundTasks, user_id: str = Depends(current_user)):
         with db.session.begin() as session:
             row = get_target(session, target_id, user_id)
             if not row.source_url:
                 raise HTTPException(422, "Add and approve a source URL before checking")
-            return {"task_id": enqueue(session, "check", row).id}
+            task_id = enqueue(session, "check", row).id
+        wake(background)
+        return {"task_id": task_id}
 
     @app.post("/api/targets/{target_id}/approve")
     def approve(target_id: str, data: Approval = Approval(), user_id: str = Depends(current_user)):
@@ -348,7 +362,7 @@ def create_app(settings=None):
             return [serialize(row) for row in session.scalars(select(Delivery).where(Delivery.user_id == user_id).order_by(Delivery.created_at.desc()).limit(500))]
 
     @app.post("/api/email/test")
-    def test_email(user_id: str = Depends(current_user)):
+    def test_email(background: BackgroundTasks, user_id: str = Depends(current_user)):
         if not email_configured():
             raise HTTPException(422, "Configure EMAIL_FROM and the email transport's credentials first")
         with db.session.begin() as session:
@@ -360,6 +374,7 @@ def create_app(settings=None):
             delivery_id = delivery.id
         # Only the worker owns transport. Sending here would race the worker
         # and could dispatch unrelated pending alerts from a test-email request.
+        wake(background)
         return {"status": "pending", "delivery_id": delivery_id}
 
     @app.get("/api/tasks")

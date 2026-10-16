@@ -249,3 +249,27 @@ def test_resend_request_shape(tmp_path, monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda url, **kw: httpx.Response(503, request=httpx.Request("POST", url)))
     with pytest.raises(httpx.HTTPStatusError):
         send_resend(resend_settings(tmp_path), "person@example.com", "Subject", "Body", "delivery-123")
+
+
+def test_a_scheduled_worker_is_started_only_for_work_someone_waits_on(tmp_path, monkeypatch):
+    job = "projects/example/locations/us-east4/jobs/waymark-worker"
+    woken = []
+    monkeypatch.setattr("waymark.api.wake_worker", woken.append)
+    app, client = live_client(tmp_path / "scheduled", worker_job=job)
+    with client:
+        client.post("/api/auth/signup", json={"email": "person@example.com", "password": PASSWORD})
+        assert woken == [job]
+        # Nothing is queued for an unknown address, so nothing is started.
+        client.post("/api/auth/forgot", json={"email": "nobody@example.com"})
+        assert woken == [job]
+        client.post("/api/auth/verify", json={"token": link_token(app, "person@example.com", "verify")})
+        tid = client.post("/api/targets", json={"company": "Example", "role": "Analyst", "source_url": "https://boards.greenhouse.io/example"}).json()["id"]
+        assert woken == [job]
+        assert client.post(f"/api/targets/{tid}/check").status_code == 200
+        assert client.post("/api/email/test").status_code == 200
+        assert woken == [job] * 3
+    # A continuously running worker needs no start.
+    app, client = live_client(tmp_path / "continuous")
+    with client:
+        client.post("/api/auth/signup", json={"email": "person@example.com", "password": PASSWORD})
+    assert woken == [job] * 3

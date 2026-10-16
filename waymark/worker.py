@@ -12,6 +12,7 @@ from waymark.models import Evidence, Match, Posting, Preference, ResearchUsage, 
 from waymark.notifications import deliver_pending, plan_deliveries
 from waymark.services import enqueue, preferences, target_dict, utc
 from waymark.settings import Settings
+from waymark.wake import BURST_SECONDS, PASS_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -254,12 +255,19 @@ def main(argv=None):
     db = init_db(settings)
     from waymark.demo import bootstrap
     bootstrap(db, settings)
-    if "--once" in (sys.argv[1:] if argv is None else argv):
-        # One pass and exit, for a scheduler that starts the worker on a
-        # cadence (a Cloud Run job) instead of keeping it running.
+    args = sys.argv[1:] if argv is None else argv
+    if "--once" in args or "--burst" in args:
+        # For a scheduler that starts the worker on a cadence (a Cloud Run
+        # job) instead of keeping it running. --once makes one pass; --burst
+        # keeps passing for a minute, so work the API queues while the job
+        # starts is handled by the same run (waymark/wake.py).
         logger.info("Worker pass in %s mode", settings.mode)
-        run_once(db, settings)
-        return
+        deadline = time.monotonic() + (BURST_SECONDS if "--burst" in args else 0)
+        while True:
+            run_once(db, settings)
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(PASS_SECONDS)
     stopping = False
     def stop(*_):
         nonlocal stopping

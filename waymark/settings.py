@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,10 @@ class Settings:
     # How old the worker's heartbeat may be before the app reports it stopped.
     # A worker started on a schedule needs more than one interval of slack.
     worker_stale_minutes: int = 5
+    # A Cloud Run job (projects/…/locations/…/jobs/…) the API starts after
+    # queuing work someone is waiting on; see waymark/wake.py. Empty for a
+    # worker that runs continuously.
+    worker_job: str = ""
 
     @property
     def secure_cookies(self):
@@ -62,6 +67,7 @@ class Settings:
             static_dir=os.getenv("STATIC_DIR", "web/dist"),
             trusted_proxy_hops=int(os.getenv("TRUSTED_PROXY_HOPS", "0")),
             worker_stale_minutes=int(os.getenv("WORKER_STALE_MINUTES", "5")),
+            worker_job=os.getenv("WORKER_JOB", ""),
         )
         if result.mode not in {"demo", "live"}:
             raise ValueError("APP_MODE must be demo or live")
@@ -69,6 +75,8 @@ class Settings:
             raise ValueError("EMAIL_TRANSPORT must be preview, smtp, or resend")
         if not 1 <= result.worker_stale_minutes <= 1440:
             raise ValueError("WORKER_STALE_MINUTES must be from 1 to 1440")
+        if result.worker_job and not re.fullmatch(r"projects/[\w-]+/locations/[\w-]+/jobs/[\w-]+", result.worker_job):
+            raise ValueError("WORKER_JOB must look like projects/PROJECT/locations/REGION/jobs/JOB")
         if not 0 <= result.trusted_proxy_hops <= 5:
             raise ValueError("TRUSTED_PROXY_HOPS must be from 0 to 5")
         if result.mode == "demo" and result.email_transport != "preview":

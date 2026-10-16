@@ -60,7 +60,7 @@ jobs:
       - name: Point the worker job at the new image
         run: gcloud run jobs update waymark-worker --project "$PROJECT_ID" --region "$REGION" --image "$IMAGE:${{ steps.tag.outputs.tag }}" --quiet
 
-      # One worker pass reaches the database and the outbox with the new code;
+      # One worker run reaches the database and the outbox with the new code;
       # the requests show the site answers and still requires a session.
       - name: Smoke test
         run: |

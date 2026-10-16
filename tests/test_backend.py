@@ -1,6 +1,9 @@
 from datetime import date, datetime, timedelta, timezone
+import logging
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -9,7 +12,7 @@ from waymark.database import init_db
 from waymark.demo import seed_demo
 from waymark.discovery.connectors import _demo
 from waymark.discovery.matching import match_posting
-from waymark import auth
+from waymark import auth, wake, worker
 from waymark.models import Delivery, DeliveryEvent, Match, Preference, Target, Task, User
 from waymark.notifications import deliver_pending, plan_deliveries, quiet
 from waymark.schemas import Preferences
@@ -419,3 +422,45 @@ def test_a_shared_rank_word_alone_does_not_make_titles_related():
     assert match_posting(pm, {"company": "Acme", "title": "Senior Product Manager, Payments"})["status"] == "match"
     swe = {"company": "Acme", "role": "Software Engineer"}
     assert match_posting(swe, {"company": "Acme", "title": "Full Stack Engineer"})["status"] == "review"
+
+
+def test_worker_starts_are_debounced_and_a_failed_start_waits_for_the_schedule(monkeypatch, caplog):
+    job = "projects/example/locations/us-east4/jobs/waymark-worker"
+    clock, calls = [1000.0], []
+    monkeypatch.setattr(wake, "_last_wake", None)
+    monkeypatch.setattr(wake, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    def token(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(200, json={"access_token": "token-not-real"}, request=httpx.Request("GET", url))
+    def run(url, **kwargs):
+        calls.append(url)
+        assert kwargs["headers"]["Authorization"] == "Bearer token-not-real"
+        return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "get", token)
+    monkeypatch.setattr(httpx, "post", run)
+    assert wake.wake_worker(job)
+    assert calls[-1] == f"https://run.googleapis.com/v2/{job}:run"
+    # The run already started picks up work queued shortly after it.
+    clock[0] += wake.DEBOUNCE_SECONDS - 1
+    assert not wake.wake_worker(job) and len(calls) == 2
+    clock[0] += 2
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: httpx.Response(403, text="detail-with-secret", request=httpx.Request("POST", url)))
+    with caplog.at_level(logging.WARNING):
+        assert not wake.wake_worker(job)
+    assert "HTTPStatusError" in caplog.text and "detail-with-secret" not in caplog.text
+    # A failed start does not hold back the next request.
+    monkeypatch.setattr(httpx, "post", run)
+    assert wake.wake_worker(job)
+
+
+def test_a_burst_keeps_passing_until_its_last_pass_covers_debounced_starts(tmp_path, monkeypatch):
+    clock, passes = [0.0], []
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(worker, "run_once", lambda *args: passes.append(clock[0]))
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: Settings(data_dir=str(tmp_path))))
+    worker.main(["--burst"])
+    assert passes[0] == 0 and passes[-1] >= wake.BURST_SECONDS > wake.DEBOUNCE_SECONDS
+    assert all(later - earlier == wake.PASS_SECONDS for earlier, later in zip(passes, passes[1:]))
+    passes.clear()
+    worker.main(["--once"])
+    assert len(passes) == 1

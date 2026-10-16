@@ -68,6 +68,7 @@ All configuration comes from environment variables; the app does not read `.env`
 | `RESEND_API_KEY` | | Resend delivery |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_STARTTLS`, `SMTP_SSL` | | SMTP delivery |
 | `WORKER_STALE_MINUTES` | `5` | How old the worker's heartbeat may be before the app reports it stopped. Raise it when the worker runs on a schedule instead of continuously |
+| `WORKER_JOB` | | For a worker that runs as a Cloud Run job on a schedule: the job, as `projects/PROJECT/locations/REGION/jobs/JOB`, which the API starts after queuing an account email, a check, research, or a test email, so they need not wait for the schedule. Run the job with `python -m waymark.worker --burst`, and give the service's account Cloud Run Invoker on it |
 | `TRUSTED_PROXY_HOPS` | `0` | Number of proxies in front of the app that append to `X-Forwarded-For`, so sign-in rate limits see each visitor's address instead of the proxy's. Leave at `0` unless a proxy is there |
 
 ## Running it safely
