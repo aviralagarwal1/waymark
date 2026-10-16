@@ -15,6 +15,12 @@ import ActivityPage from './Activity'
 type Page = 'watchlist' | 'matches' | 'activity' | 'settings'
 const pageNames: Record<Page, string> = {watchlist: 'Watchlist', matches: 'Openings', activity: 'Activity', settings: 'Preferences'}
 type Snapshot = {targets: Target[]; matches: Match[]; tasks: Task[]; deliveries: Delivery[]; preferences: Preferences; health: Health}
+// Every request keeps the hosted database awake for five minutes, so the page
+// polls only while work is in flight and someone has acted recently. A tab
+// left open does not keep it awake.
+const POLL_MS = 7000
+const ACTIVE_MS = 10 * 60 * 1000
+const inFlight = (d: Snapshot | null) => !!d && (d.tasks.some(t => t.status === 'queued' || t.status === 'running') || d.deliveries.some(x => x.status === 'pending' || x.status === 'sending'))
 
 export default function App() {
   const [page, setPage] = useState<Page>('watchlist')
@@ -38,6 +44,7 @@ export default function App() {
   const lastVersions = useRef(new Map<string, number>())
   const polling = useRef(false)
   const mounted = useRef(true)
+  const lastActive = useRef(Date.now())
 
   const updateData = useCallback((fn: (d: Snapshot) => Snapshot) => {
     setData(d => {if (!d) return d; const next = fn(d); dataRef.current = next; return next})
@@ -45,7 +52,8 @@ export default function App() {
   const notify = useCallback((message: string, error = false) => setToast({message, error}), [])
   useEffect(() => {if (!toast) return; const id = window.setTimeout(() => setToast(null), toast.error ? 10000 : 4500); return () => window.clearTimeout(id)}, [toast])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (background = false) => {
+    if (!background) lastActive.current = Date.now()
     if (polling.current) return
     polling.current = true
     try {
@@ -67,7 +75,7 @@ export default function App() {
   useEffect(() => {
     mounted.current = true
     void refresh()
-    const timer = window.setInterval(() => {if (document.visibilityState === 'visible') void refresh()}, 7000)
+    const timer = window.setInterval(() => {if (document.visibilityState === 'visible' && inFlight(dataRef.current) && Date.now() - lastActive.current < ACTIVE_MS) void refresh(true)}, POLL_MS)
     const focus = () => void refresh()
     window.addEventListener('focus', focus)
     return () => {mounted.current = false; window.clearInterval(timer); window.removeEventListener('focus', focus)}
